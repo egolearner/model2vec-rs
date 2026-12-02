@@ -22,6 +22,13 @@ use crate::fast_wordpiece::FastWordPiece;
 /// Default `max_length` when a model config does not set one, as in model2vec.
 pub const DEFAULT_MAX_LENGTH: usize = 512;
 
+/// An embedding and whether the input had more token IDs than the requested limit.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LimitedEmbedding {
+    pub embedding: Vec<f32>,
+    pub truncated: bool,
+}
+
 thread_local! {
     static TOKEN_IDS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
     static INT_SUM: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
@@ -826,6 +833,16 @@ impl StaticModel {
         self.encode_one(sentence, self.max_length, self.inner.normalize)
     }
 
+    /// Tokenize the entire sentence and pool at most the first `limit` token IDs.
+    ///
+    /// Unknown IDs count towards the limit before being excluded from the mean.
+    /// No character-length heuristic is applied. A zero limit yields a zero vector.
+    pub fn encode_with_token_limit(&self, sentence: &str, limit: usize) -> Result<LimitedEmbedding> {
+        let mut embedding = vec![0.0; self.dim()];
+        let truncated = self.tokenize_and_pool(sentence, Some(limit), self.normalize(), &mut embedding)?;
+        Ok(LimitedEmbedding { embedding, truncated })
+    }
+
     /// Truncate, tokenize and pool one text.
     /// Uses the custom WordPiece tokenizer or Unigram model when the model
     /// matches that pipeline; other pipelines use the `tokenizers` crate.
@@ -841,21 +858,37 @@ impl StaticModel {
         let text = max_length.map_or(text, |max_tok| {
             Self::truncate_str(text, max_tok, model.tokenizer.median_token_length)
         });
-        match &model.tokenizer.tokenization {
+        self.tokenize_and_pool(text, max_length, normalize, out)
+            .expect("tokenization failed");
+    }
+
+    fn tokenize_and_pool(
+        &self,
+        text: &str,
+        max_length: Option<usize>,
+        normalize: bool,
+        out: &mut [f32],
+    ) -> Result<bool> {
+        let mut pool = |ids: &[u32]| {
+            self.pool_ids(ids, max_length, normalize, out);
+            max_length.is_some_and(|limit| ids.len() > limit)
+        };
+        let truncated = match &self.inner.tokenizer.tokenization {
             Tokenization::WordPiece(ft) => TOKEN_IDS.with_borrow_mut(|ids| {
                 ids.clear();
                 ft.encode_ids_into(text, ids);
-                self.pool_ids(ids, max_length, normalize, out)
+                pool(ids)
             }),
             Tokenization::Unigram(tokenizer, fu) => {
-                let ids = fu.encode_ids(tokenizer, text).expect("tokenization failed");
-                self.pool_ids(&ids, max_length, normalize, out)
+                let ids = fu.encode_ids(tokenizer, text).map_err(|e| anyhow!(e))?;
+                pool(&ids)
             }
             Tokenization::Crate(tokenizer) => {
-                let encoding = tokenizer.encode_fast(text, false).expect("tokenization failed");
-                self.pool_ids(encoding.get_ids(), max_length, normalize, out)
+                let encoding = tokenizer.encode_fast(text, false).map_err(|e| anyhow!(e))?;
+                pool(encoding.get_ids())
             }
-        }
+        };
+        Ok(truncated)
     }
 
     /// Mean-pool the first `max_length` token IDs, skipping the unk token.

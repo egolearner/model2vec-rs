@@ -8,6 +8,25 @@ const NON_NORMALIZED_NATIVE_CONFIG: &str = r#"{"model_type":"model2vec","normali
 const STATIC_EMBEDDING_SUBFOLDER: &str = "0_StaticEmbedding";
 const NESTED_STATIC_EMBEDDING_SUBFOLDER: &str = "some/path/0_StaticEmbedding";
 
+#[test]
+fn strict_limit_counts_original_ids_without_cutting_characters() {
+    let model = load_test_model();
+    let hello = model.encode_single("hello");
+    let exact = model
+        .encode_with_token_limit(&format!("{}hello", " ".repeat(20000)), 1)
+        .unwrap();
+    assert_eq!(exact.embedding, hello);
+    assert!(!exact.truncated);
+    let limited = model.encode_with_token_limit("[UNK] hello world", 2).unwrap();
+    assert_eq!(limited.embedding, hello);
+    assert!(limited.truncated);
+    for (text, truncated) in [("", false), ("[UNK]", true), ("hello", true)] {
+        let result = model.encode_with_token_limit(text, 0).unwrap();
+        assert_eq!(result.truncated, truncated);
+        assert_eq!(result.embedding, vec![0.0; model.dim()]);
+    }
+}
+
 /// Test that encoding an empty input slice yields an empty output
 #[test]
 fn test_encode_empty_input() {
